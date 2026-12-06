@@ -1,0 +1,78 @@
+# Production-like local stack: Postgres + Redis + API + worker (Celery) + dispatcher + web.
+#   docker compose up --build
+# Uses mock Meta + mock payments by default. NOT for production secrets.
+name: commentlink
+
+x-backend-env: &backend-env
+  ENVIRONMENT: development
+  DATABASE_URL: postgresql+psycopg://commentlink:commentlink@db:5432/commentlink
+  REDIS_URL: redis://redis:6379/0
+  PUBLIC_APP_URL: http://localhost:3000
+  CORS_ORIGINS: '["http://localhost:3000"]'
+  META_MODE: mock
+  PAYMENTS_MODE: mock
+  EMAIL_MODE: console
+  INLINE_WORKER: "false"
+  BOOTSTRAP_ADMIN_EMAIL: admin@example.com
+
+services:
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: commentlink
+      POSTGRES_PASSWORD: commentlink
+      POSTGRES_DB: commentlink
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U commentlink"]
+      interval: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+
+  migrate:
+    build: ./backend
+    command: ["alembic", "upgrade", "head"]
+    environment: *backend-env
+    depends_on:
+      db: { condition: service_healthy }
+
+  api:
+    build: ./backend
+    environment: *backend-env
+    ports: ["8000:8000"]
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      redis: { condition: service_healthy }
+
+  dispatcher:
+    build: ./backend
+    command: ["python", "-m", "app.workers.run"]  # claims outbox rows, publishes to Celery
+    environment: *backend-env
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      redis: { condition: service_healthy }
+
+  worker:
+    build: ./backend
+    command: ["celery", "-A", "app.workers.celery_app", "worker", "--loglevel=INFO", "--concurrency=4"]
+    environment: *backend-env
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      redis: { condition: service_healthy }
+
+  web:
+    build:
+      context: ./frontend
+      args: { BACKEND_URL: "http://api:8000" }
+    environment:
+      BACKEND_URL: http://api:8000
+    ports: ["3000:3000"]
+    depends_on: [api]
+
+volumes:
+  pgdata:
